@@ -1,0 +1,13 @@
+[project]
+name = "a-ponte"
+version = "0.1.0"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "fastapi==0.165.0",
+    "httpx2==2.17.1",
+    "mcp==2.3.0",
+    "uvicorn==0.55.0",
+]
+
+[tool.uv]
+package = false
