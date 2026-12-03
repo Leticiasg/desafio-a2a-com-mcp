@@ -75,7 +75,7 @@ class ServidorFalso:
         self.http.server_close()
 
 
-class ClienteTest(unittest.TestCase):
+class ComServidor(unittest.TestCase):
     def setUp(self):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
@@ -112,6 +112,8 @@ class ClienteTest(unittest.TestCase):
         texto = os.pread(self.log.fileno(), 1_000_000, 0).decode()
         return re.findall(r'^metodo="(.*?)" id="(.*?)" traceparent="(.*?)"$', texto, re.M)
 
+
+class ClienteTest(ComServidor):
     def test_reserva_livre(self):
         r = pedir(sala="sala-porao", inicio="09:00", fim="10:00")
         self.assertIsInstance(r, Reserva)
