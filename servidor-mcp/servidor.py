@@ -14,6 +14,7 @@ DADOS = Path(__file__).resolve().parent.parent / "dados"
 SALAS = json.loads((DADOS / "salas.json").read_text(encoding="utf-8"))
 RESERVAS = json.loads((DADOS / "reservas.json").read_text(encoding="utf-8"))
 POLITICA = (DADOS / "politica-de-uso.md").read_text(encoding="utf-8")
+VERSAO_POLITICA = POLITICA.splitlines()[0].removeprefix("versao:").strip()
 
 FUSO = timezone(timedelta(hours=-3))
 ABERTURA, FECHAMENTO = time(8), time(20)
@@ -42,6 +43,17 @@ class Disponibilidade(BaseModel):
     sala: str
     livre: bool
     conflitos: list[Conflito]
+
+
+class Reserva(BaseModel):
+    reserva: str | None = None
+    reservado: bool = True
+    sala: str | None = None
+    inicio: str | None = None
+    fim: str | None = None
+    responsavel: str | None = None
+    politica: str | None = None
+    motivo: str | None = None
 
 
 mcp = MCPServer("central-de-salas", version="1.0.0")
@@ -75,17 +87,34 @@ def validar(sala: str, inicio: str, fim: str) -> tuple[datetime, datetime]:
     return de, ate
 
 
-@mcp.tool(description="Diz se uma sala esta livre no intervalo, e quais reservas conflitam.")
-def consultar_disponibilidade(sala: str, inicio: str, fim: str) -> Disponibilidade:
-    de, ate = validar(sala, inicio, fim)
-    conflitos = [
+def buscar_conflitos(sala: str, de: datetime, ate: datetime) -> list[dict]:
+    return [
         r
         for r in RESERVAS
         if r["sala"] == sala
         and datetime.fromisoformat(r["inicio"]) < ate
         and de < datetime.fromisoformat(r["fim"])
     ]
+
+
+@mcp.tool(description="Diz se uma sala esta livre no intervalo, e quais reservas conflitam.")
+def consultar_disponibilidade(sala: str, inicio: str, fim: str) -> Disponibilidade:
+    de, ate = validar(sala, inicio, fim)
+    conflitos = buscar_conflitos(sala, de, ate)
     return Disponibilidade(sala=sala, livre=not conflitos, conflitos=conflitos)
+
+
+# async e sem await: o SDK roda funcoes comuns em threads, e a reserva poderia ser duplicada.
+@mcp.tool(description="Reserva uma sala, se ela estiver livre no intervalo.")
+async def reservar_sala(sala: str, inicio: str, fim: str, responsavel: str) -> Reserva:
+    de, ate = validar(sala, inicio, fim)
+    if buscar_conflitos(sala, de, ate):
+        # shortcut: mensagem provisoria, trocar pela pergunta com alternativas
+        raise ToolError("Sala ocupada nesse intervalo")
+    id_reserva = f"res-{len(RESERVAS) + 1:04d}"
+    dados = {"sala": sala, "inicio": inicio, "fim": fim, "responsavel": responsavel}
+    RESERVAS.append({"id": id_reserva, **dados})
+    return Reserva(reserva=id_reserva, politica=VERSAO_POLITICA, **dados)
 
 
 @mcp.resource("politica://uso", mime_type="text/markdown")

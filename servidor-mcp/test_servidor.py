@@ -8,6 +8,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 PASTA = Path(__file__).resolve().parent
@@ -23,24 +24,24 @@ def h(hora):
 
 
 class ServidorTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
+    # Um servidor por teste: as reservas de um nao aparecem no outro.
+    def setUp(self):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             porta = s.getsockname()[1]
-        cls.url = f"http://127.0.0.1:{porta}/mcp"
-        cls.log = tempfile.TemporaryFile()
-        cls.processo = subprocess.Popen(
+        self.url = f"http://127.0.0.1:{porta}/mcp"
+        self.log = tempfile.TemporaryFile()
+        self.processo = subprocess.Popen(
             [sys.executable, str(PASTA / "servidor.py")],
             env={**os.environ, "MCP_PORT": str(porta)},
             stdout=subprocess.DEVNULL,
-            stderr=cls.log,
+            stderr=self.log,
         )
-        cls.addClassCleanup(cls.log.close)
-        cls.addClassCleanup(cls.processo.wait)
-        cls.addClassCleanup(cls.processo.terminate)
+        self.addCleanup(self.log.close)
+        self.addCleanup(self.processo.wait)
+        self.addCleanup(self.processo.terminate)
         for _ in range(100):
-            if cls.processo.poll() is not None:
+            if self.processo.poll() is not None:
                 raise RuntimeError("o servidor encerrou ao subir")
             try:
                 socket.create_connection(("127.0.0.1", porta), 0.1).close()
@@ -218,6 +219,67 @@ class ServidorTest(unittest.TestCase):
                 self.assertIs(r["isError"], True)
                 prefixo = "Error executing tool consultar_disponibilidade: "
                 self.assertEqual(r["content"][0]["text"], prefixo + mensagem)
+
+    def reservar(self, sala, inicio, fim, responsavel="Doc"):
+        args = {"sala": sala, "inicio": inicio, "fim": fim, "responsavel": responsavel}
+        _, r, _ = self.chamar("tools/call", {"name": "reservar_sala", "arguments": args})
+        return r["result"]
+
+    def test_reserva_do_exemplo(self):
+        exemplo = json.loads((PASTA.parent / "exemplos/wire/02-tools-call-livre.json").read_text())
+        pedido = exemplo["request"]["body"]["params"]["arguments"]
+        dados = {p: p.read_bytes() for p in (PASTA.parent / "dados").iterdir()}
+        r = self.reservar(**pedido)
+        esperado = exemplo["response"]["body"]["result"]
+        for campo in ("content", "isError", "resultType", "structuredContent"):
+            self.assertEqual(r.get(campo), esperado[campo])
+        consulta = self.consultar("sala-aquario", h("09:30"), h("10:30"))["structuredContent"]
+        self.assertEqual(consulta["conflitos"], [{
+            "id": "res-0003", "inicio": h("09:00"), "fim": h("10:00"), "responsavel": "Doc",
+        }])
+        self.assertEqual(dados, {p: p.read_bytes() for p in (PASTA.parent / "dados").iterdir()})
+
+    def test_recusa_nao_grava(self):
+        for sala, inicio, fim, mensagem in (
+            ("sala-garagem", h("14:30"), h("15:30"), "Sala ocupada nesse intervalo"),
+            ("sala-garagem", "2026-11-03T17:00:00Z", "2026-11-03T18:00:00Z",
+             "Sala ocupada nesse intervalo"),
+            ("sala-delorean", h("09:00"), h("10:00"), "Sala inexistente: sala-delorean"),
+            ("sala-aquario", h("10:00"), h("09:00"),
+             "Intervalo invalido: fim deve ser posterior a inicio"),
+            ("sala-aquario", h("07:00"), h("08:00"),
+             "Fora da janela de uso: a politica permite reservas entre 08:00 e 20:00"),
+            ("sala-aquario", h("09:00"), h("12:00"),
+             "Duracao acima do limite: a politica permite no maximo 2 horas"),
+            ("sala-aquario", "2026-11-03T09:00:00", h("10:00"),
+             "Data invalida: inicio deve estar em ISO 8601 com fuso horario"),
+        ):
+            with self.subTest(mensagem):
+                r = self.reservar(sala, inicio, fim)
+                self.assertIs(r["isError"], True)
+                self.assertEqual(
+                    r["content"][0]["text"], f"Error executing tool reservar_sala: {mensagem}")
+        # o id mostra que nenhuma recusa gravou
+        r = self.reservar("sala-aquario", h("09:00"), h("10:00"))
+        self.assertEqual(r["structuredContent"]["reserva"], "res-0003")
+
+    def test_reservas_encostadas(self):
+        ids = [
+            self.reservar("sala-porao", inicio, fim)["structuredContent"]["reserva"]
+            for inicio, fim in (
+                (h("09:00"), h("10:00")),
+                (h("10:00"), h("11:00")),
+                ("2026-11-03T14:00:00Z", "2026-11-03T15:00:00Z"),
+            )
+        ]
+        self.assertEqual(ids, ["res-0003", "res-0004", "res-0005"])
+        self.assertTrue(self.reservar("sala-porao", h("11:30"), h("12:30"))["isError"])
+
+    def test_pedidos_simultaneos(self):
+        with ThreadPoolExecutor(20) as executor:
+            rs = list(executor.map(
+                lambda _: self.reservar("sala-porao", h("09:00"), h("10:00")), range(20)))
+        self.assertEqual(sum(not r["isError"] for r in rs), 1)
 
     def test_log(self):
         self.chamar("tools/list", meta={**META, "traceparent": TRACE}, id="com-trace")
