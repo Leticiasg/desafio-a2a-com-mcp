@@ -12,6 +12,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from mcp.server.request_state import AESGCMRequestStateCodec
+
 PASTA = Path(__file__).resolve().parent
 SEGREDO = secrets.token_hex(32)
 VERSAO = "2026-07-28"
@@ -25,9 +27,16 @@ def h(hora):
     return f"2026-11-03T{hora}{':00' if len(hora) == 5 else ''}-03:00"
 
 
+def aceitar(sala):
+    return {"action": "accept", "content": {"sala": sala}}
+
+
 class ServidorTest(unittest.TestCase):
     # Um servidor por teste: as reservas de um nao aparecem no outro.
     def setUp(self):
+        self.subir()
+
+    def subir(self):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             porta = s.getsockname()[1]
@@ -230,6 +239,24 @@ class ServidorTest(unittest.TestCase):
     def reservar(self, *args, **kw):
         return self.pedir_reserva(*args, **kw)[1]["result"]
 
+    def pausar(self, sala="sala-garagem", inicio=h("14:00"), fim=h("15:00"), responsavel="Marty"):
+        pedido = {"sala": sala, "inicio": inicio, "fim": fim, "responsavel": responsavel}
+        r = self.reservar(**pedido)
+        self.assertEqual(r["resultType"], "input_required")
+        return pedido, next(iter(r["inputRequests"])), r["requestState"]
+
+    def retomar(self, pausa, resposta, **trocas):
+        pedido, chave, estado = pausa
+        params = {
+            "name": "reservar_sala", "arguments": pedido,
+            "inputResponses": {chave: resposta}, "requestState": estado, **trocas,
+        }
+        return self.chamar("tools/call", {k: v for k, v in params.items() if v is not None})
+
+    def assertNadaGravado(self, proximo="res-0003"):
+        r = self.reservar("sala-aquario", h("09:00"), h("10:00"))
+        self.assertEqual(r["structuredContent"]["reserva"], proximo)
+
     def alternativas(self, sala, inicio, fim):
         r = self.reservar(sala, inicio, fim)
         self.assertEqual(r["resultType"], "input_required")
@@ -356,6 +383,146 @@ class ServidorTest(unittest.TestCase):
             self.assertTrue(self.consultar(sala, *pedido[1:])["structuredContent"]["livre"])
         r = self.reservar("sala-aquario", h("09:00"), h("10:00"))
         self.assertEqual(r["structuredContent"]["reserva"], "res-0003")
+
+    def test_retomada_do_exemplo(self):
+        for arquivo, proximo in (("04-tools-call-retry", "res-0003"),
+                                 ("11-tools-call-retry-recusa", "res-0004")):
+            exemplo = json.loads((PASTA.parent / f"exemplos/wire/{arquivo}.json").read_text())
+            params = exemplo["request"]["body"]["params"]
+            esperado = exemplo["response"]["body"]["result"]
+            [resposta] = params["inputResponses"].values()
+            _, r, _ = self.retomar(self.pausar(**params["arguments"]), resposta)
+            r = r["result"]
+            # no exemplo 04 ja havia outra reserva, entao o id dele e o seguinte
+            reserva = proximo if esperado["structuredContent"]["reservado"] else None
+            dados = {**esperado["structuredContent"], "reserva": reserva}
+            self.assertEqual((r["resultType"], r["isError"]), ("complete", False))
+            self.assertEqual(r["structuredContent"], dados)
+            self.assertEqual(json.loads(r["content"][0]["text"]), dados)
+        r = self.consultar("sala-fusca", h("14:00"), h("15:00"))["structuredContent"]
+        self.assertEqual([c["id"] for c in r["conflitos"]], ["res-0003"])
+
+    def test_recusa(self):
+        for acao in ("decline", "cancel"):
+            _, r, _ = self.retomar(self.pausar(), {"action": acao})
+            self.assertEqual((r["result"]["resultType"], r["result"]["isError"]), ("complete", False))
+            self.assertIs(r["result"]["structuredContent"]["reservado"], False)
+            self.assertEqual(r["result"]["structuredContent"]["motivo"], "recusado")
+        self.assertNadaGravado()
+
+    def test_resposta_invalida(self):
+        pausa = self.pausar()
+        for resposta in (
+            aceitar("sala-aquario"), aceitar("sala-garagem"), aceitar("sala-delorean"),
+            aceitar(None), aceitar(1), aceitar(["sala-fusca"]), aceitar({"id": "sala-fusca"}),
+            {"action": "accept"}, {"action": "accept", "content": {}},
+            {"action": "talvez"}, {}, "sala-fusca", [], {"roots": []},
+        ):
+            with self.subTest(resposta=resposta):
+                self.recusado(self.retomar(pausa, resposta), -32602)
+        boa = {pausa[1]: aceitar("sala-fusca")}
+        for trocas in (
+            {"inputResponses": {}}, {"inputResponses": {"outra": aceitar("sala-fusca")}},
+            {"inputResponses": []}, {"inputResponses": None},
+            {"requestState": None, "inputResponses": boa},
+            {"requestState": None, "inputResponses": {}},
+            {"requestState": ""}, {"requestState": 1}, {"requestState": "v1."},
+        ):
+            with self.subTest(trocas=trocas):
+                self.recusado(self.retomar(pausa, aceitar("sala-fusca"), **trocas), -32602)
+        # resposta sem estado, numa sala livre: nao vira um pedido novo
+        livre = {"sala": "sala-aquario", "inicio": h("09:00"), "fim": h("10:00"), "responsavel": "Doc"}
+        r = self.retomar((livre, *pausa[1:]), aceitar("sala-fusca"), requestState=None)
+        self.recusado(r, -32602)
+        self.assertNadaGravado()
+
+    def test_estado_adulterado(self):
+        pausa = self.pausar()
+        pedido, chave, estado = pausa
+        for i, letra in enumerate(estado):
+            outro = estado[:i] + ("B" if letra == "A" else "A") + estado[i + 1:]
+            self.recusado(self.retomar((pedido, chave, outro), aceitar("sala-fusca")), -32602)
+        alfabeto = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        for letra in alfabeto.replace(estado[-1], ""):
+            outro = estado[:-1] + letra
+            self.recusado(self.retomar((pedido, chave, outro), aceitar("sala-fusca")), -32602)
+        for outro in (estado[:-1], estado + "A", estado + "="):
+            self.recusado(self.retomar((pedido, chave, outro), aceitar("sala-fusca")), -32602)
+        self.assertNadaGravado()
+
+    def test_estado_expirado(self):
+        pedido, chave, estado = self.pausar()
+        codec = AESGCMRequestStateCodec([SEGREDO])
+        conteudo = json.loads(codec.unseal(estado))
+        validade = conteudo["exp"] - conteudo["iat"]
+        self.assertTrue(5 * 60 <= validade <= 30 * 60, validade)
+        vencido = codec.seal(json.dumps({**conteudo, "exp": time.time() - 1}).encode())
+        self.recusado(self.retomar((pedido, chave, vencido), aceitar("sala-fusca")), -32602)
+        # relacrado sem mudar a validade, o mesmo estado passa: so a expiracao o derrubou
+        igual = codec.seal(json.dumps(conteudo).encode())
+        _, r, _ = self.retomar((pedido, chave, igual), aceitar("sala-fusca"))
+        self.assertEqual(r["result"]["structuredContent"]["reserva"], "res-0003")
+
+    def test_argumentos_trocados(self):
+        pausa = self.pausar()
+        for campo, valor in (
+            ("sala", "sala-porao"), ("inicio", h("13:00")), ("fim", h("15:30")), ("responsavel", "Biff"),
+        ):
+            with self.subTest(campo):
+                args = {**pausa[0], campo: valor}
+                self.recusado(self.retomar(pausa, aceitar("sala-fusca"), arguments=args), -32602)
+        consulta = {"name": "consultar_disponibilidade"}
+        self.recusado(self.retomar(pausa, aceitar("sala-fusca"), **consulta), -32602)
+        self.assertNadaGravado()
+
+    def test_escolhida_ocupada_na_pausa(self):
+        pausa = self.pausar()
+        self.reservar("sala-fusca", h("14:30"), h("15:30"))
+        _, r, _ = self.retomar(pausa, aceitar("sala-fusca"))
+        r = r["result"]
+        self.assertEqual(r["resultType"], "input_required")
+        [(chave, pergunta)] = r["inputRequests"].items()
+        opcoes = pergunta["params"]["requestedSchema"]["properties"]["sala"]["enum"]
+        self.assertEqual(opcoes, ["sala-mirante"])
+        self.assertNotEqual(r["requestState"], pausa[2])
+        nova = (pausa[0], chave, r["requestState"])
+        self.recusado(self.retomar(nova, aceitar("sala-fusca")), -32602)
+        _, r, _ = self.retomar(nova, aceitar("sala-mirante"))
+        self.assertEqual(r["result"]["structuredContent"]["sala"], "sala-mirante")
+        self.assertEqual(r["result"]["structuredContent"]["reserva"], "res-0004")
+        # agora nao sobra nenhuma
+        _, r, _ = self.retomar(nova, aceitar("sala-mirante"))
+        self.assertIs(r["result"]["isError"], True)
+        self.assertIn("Sem alternativas disponiveis no intervalo", r["result"]["content"][0]["text"])
+
+    def test_reinicio_na_pausa(self):
+        self.reservar("sala-porao", h("09:00"), h("10:00"), "Ocupante")
+        original = self.pausar()
+        sumiu = self.pausar("sala-porao", h("09:00"), h("10:00"), "Doc")
+        self.processo.terminate()
+        self.processo.wait()
+        self.subir()
+        _, r, _ = self.retomar(original, aceitar("sala-fusca"))
+        dados = r["result"]["structuredContent"]
+        self.assertEqual((dados["sala"], dados["responsavel"]), ("sala-fusca", "Marty"))
+        # a sala original ficou livre com o reinicio, mas vale a escolhida
+        r = self.consultar("sala-porao", h("09:00"), h("10:00"))
+        self.assertTrue(r["structuredContent"]["livre"])
+        _, r, _ = self.retomar(sumiu, aceitar("sala-garagem"))
+        dados = r["result"]["structuredContent"]
+        self.assertEqual((dados["sala"], dados["inicio"], dados["responsavel"]),
+                         ("sala-garagem", h("09:00"), "Doc"))
+        r = self.consultar("sala-porao", h("09:00"), h("10:00"))
+        self.assertTrue(r["structuredContent"]["livre"])
+
+    def test_estado_usado_duas_vezes(self):
+        pausa = self.pausar()
+        self.retomar(pausa, aceitar("sala-fusca"))
+        _, r, _ = self.retomar(pausa, aceitar("sala-fusca"))
+        self.assertEqual(r["result"]["resultType"], "input_required", "nao reserva em dobro")
+        # limite conhecido: sem memoria no servidor, outra sala vira uma segunda reserva
+        _, r, _ = self.retomar(pausa, aceitar("sala-mirante"))
+        self.assertEqual(r["result"]["structuredContent"]["reserva"], "res-0004")
 
     def test_segredo_obrigatorio(self):
         for segredo in (None, "", "curto-e-secreto"):

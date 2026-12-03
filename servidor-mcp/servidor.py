@@ -10,9 +10,11 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.request_state import RequestStateSecurity
 from mcp.shared.exceptions import MCPError
 from mcp_types import (
+    INVALID_PARAMS,
     MISSING_REQUIRED_CLIENT_CAPABILITY,
     ElicitRequest,
     ElicitRequestFormParams,
+    ElicitResult,
     InputRequiredResult,
 )
 from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS
@@ -67,6 +69,8 @@ class Reserva(BaseModel):
 SEGREDO = os.environ.get("REQUEST_STATE_SECRET", "")
 if len(SEGREDO.encode()) < 32:
     sys.exit("Defina REQUEST_STATE_SECRET com 32 bytes ou mais.")
+
+PERGUNTA = "escolha_de_sala"
 
 mcp = MCPServer(
     "central-de-salas",
@@ -155,9 +159,24 @@ def perguntar_sala(pedido: dict, alternativas: list[str]) -> InputRequiredResult
     )
     # O SDK cifra o request_state na saida e o confere na volta.
     return InputRequiredResult(
-        input_requests={"escolha_de_sala": ElicitRequest(params=pergunta)},
+        input_requests={PERGUNTA: ElicitRequest(params=pergunta)},
         request_state=json.dumps({"pedido": pedido, "alternativas": alternativas}),
     )
+
+
+def ler_retomada(ctx: Context) -> tuple[dict, str | None]:
+    """Devolve o pedido lacrado e a sala escolhida, ou None se a pessoa recusou."""
+    resposta = (ctx.input_responses or {}).get(PERGUNTA)
+    # Estado e resposta so valem juntos. O SDK ja conferiu o lacre, a validade e os argumentos.
+    if ctx.request_state is None or not isinstance(resposta, ElicitResult):
+        raise MCPError(code=INVALID_PARAMS, message="Retomada sem estado ou sem resposta valida")
+    estado = json.loads(ctx.request_state)
+    if resposta.action != "accept":
+        return estado["pedido"], None
+    escolhida = (resposta.content or {}).get("sala")
+    if escolhida not in estado["alternativas"]:
+        raise MCPError(code=INVALID_PARAMS, message="Escolha fora das alternativas oferecidas")
+    return estado["pedido"], escolhida
 
 
 # async e sem await: o SDK roda funcoes comuns em threads, e a reserva poderia ser duplicada.
@@ -167,17 +186,20 @@ def perguntar_sala(pedido: dict, alternativas: list[str]) -> InputRequiredResult
 async def reservar_sala(
     sala: str, inicio: str, fim: str, responsavel: str, ctx: Context
 ) -> Reserva | InputRequiredResult:
+    pedido = {"sala": sala, "inicio": inicio, "fim": fim, "responsavel": responsavel}
+    escolhida = sala
     if ctx.request_state is not None or ctx.input_responses is not None:
-        # shortcut: recusa a resposta da pergunta ate a retomada existir
-        raise ToolError("Retomada ainda nao disponivel")
-    de, ate = validar(sala, inicio, fim)
-    dados = {"sala": sala, "inicio": inicio, "fim": fim, "responsavel": responsavel}
-    if buscar_conflitos(sala, de, ate):
-        alternativas = buscar_alternativas(sala, de, ate)
+        pedido, escolhida = ler_retomada(ctx)
+        if escolhida is None:
+            return Reserva(reservado=False, motivo="recusado")
+    de, ate = validar(escolhida, pedido["inicio"], pedido["fim"])
+    if buscar_conflitos(escolhida, de, ate):
+        alternativas = buscar_alternativas(pedido["sala"], de, ate)
         if not alternativas:
             raise ToolError("Sem alternativas disponiveis no intervalo")
         exigir_formulario(ctx)
-        return perguntar_sala(dados, alternativas)
+        return perguntar_sala(pedido, alternativas)
+    dados = {**pedido, "sala": escolhida}
     id_reserva = f"res-{len(RESERVAS) + 1:04d}"
     RESERVAS.append({"id": id_reserva, **dados})
     return Reserva(reserva=id_reserva, politica=VERSAO_POLITICA, **dados)
