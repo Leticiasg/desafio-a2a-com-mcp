@@ -5,8 +5,16 @@ from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 
 import uvicorn
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.request_state import RequestStateSecurity
+from mcp.shared.exceptions import MCPError
+from mcp_types import (
+    MISSING_REQUIRED_CLIENT_CAPABILITY,
+    ElicitRequest,
+    ElicitRequestFormParams,
+    InputRequiredResult,
+)
 from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS
 from pydantic import BaseModel
 
@@ -56,7 +64,15 @@ class Reserva(BaseModel):
     motivo: str | None = None
 
 
-mcp = MCPServer("central-de-salas", version="1.0.0")
+SEGREDO = os.environ.get("REQUEST_STATE_SECRET", "")
+if len(SEGREDO.encode()) < 32:
+    sys.exit("Defina REQUEST_STATE_SECRET com 32 bytes ou mais.")
+
+mcp = MCPServer(
+    "central-de-salas",
+    version="1.0.0",
+    request_state_security=RequestStateSecurity(keys=[SEGREDO], ttl=600),
+)
 
 
 @mcp.tool(description="Lista todas as salas com capacidade e recursos.")
@@ -104,15 +120,65 @@ def consultar_disponibilidade(sala: str, inicio: str, fim: str) -> Disponibilida
     return Disponibilidade(sala=sala, livre=not conflitos, conflitos=conflitos)
 
 
+def buscar_alternativas(sala: str, de: datetime, ate: datetime) -> list[str]:
+    minimo = next(s["capacidade"] for s in SALAS if s["id"] == sala)
+    livres = [
+        s for s in SALAS if s["capacidade"] >= minimo and not buscar_conflitos(s["id"], de, ate)
+    ]
+    livres.sort(key=lambda s: (s["capacidade"], s["id"]))
+    return [s["id"] for s in livres[:3]]
+
+
+def exigir_formulario(ctx: Context) -> None:
+    capabilities = ctx.client_capabilities
+    elicitation = capabilities.elicitation if capabilities else None
+    # Como no SDK: elicitation vazio equivale a form; so url nao serve.
+    if elicitation is None or (elicitation.form is None and elicitation.url is not None):
+        raise MCPError(
+            code=MISSING_REQUIRED_CLIENT_CAPABILITY,
+            message="O cliente nao declarou elicitation em form mode",
+            data={"requiredCapabilities": {"elicitation": {"form": {}}}},
+        )
+
+
+def perguntar_sala(pedido: dict, alternativas: list[str]) -> InputRequiredResult:
+    escolha = {
+        "type": "string",
+        "title": "Sala",
+        "description": "Sala alternativa escolhida",
+        "enum": alternativas,
+    }
+    pergunta = ElicitRequestFormParams(
+        mode="form",
+        message="A sala pedida esta ocupada nesse intervalo. Escolha uma alternativa.",
+        requested_schema={"type": "object", "properties": {"sala": escolha}, "required": ["sala"]},
+    )
+    # O SDK cifra o request_state na saida e o confere na volta.
+    return InputRequiredResult(
+        input_requests={"escolha_de_sala": ElicitRequest(params=pergunta)},
+        request_state=json.dumps({"pedido": pedido, "alternativas": alternativas}),
+    )
+
+
 # async e sem await: o SDK roda funcoes comuns em threads, e a reserva poderia ser duplicada.
-@mcp.tool(description="Reserva uma sala, se ela estiver livre no intervalo.")
-async def reservar_sala(sala: str, inicio: str, fim: str, responsavel: str) -> Reserva:
+@mcp.tool(
+    description="Reserva uma sala. Se o intervalo estiver ocupado, pergunta qual alternativa usar."
+)
+async def reservar_sala(
+    sala: str, inicio: str, fim: str, responsavel: str, ctx: Context
+) -> Reserva | InputRequiredResult:
+    if ctx.request_state is not None or ctx.input_responses is not None:
+        # shortcut: recusa a resposta da pergunta ate a retomada existir
+        raise ToolError("Retomada ainda nao disponivel")
     de, ate = validar(sala, inicio, fim)
-    if buscar_conflitos(sala, de, ate):
-        # shortcut: mensagem provisoria, trocar pela pergunta com alternativas
-        raise ToolError("Sala ocupada nesse intervalo")
-    id_reserva = f"res-{len(RESERVAS) + 1:04d}"
     dados = {"sala": sala, "inicio": inicio, "fim": fim, "responsavel": responsavel}
+    if buscar_conflitos(sala, de, ate):
+        alternativas = buscar_alternativas(sala, de, ate)
+        if not alternativas:
+            raise ToolError("Sem alternativas disponiveis no intervalo")
+        exigir_formulario(ctx)
+        return perguntar_sala(dados, alternativas)
+    id_reserva = f"res-{len(RESERVAS) + 1:04d}"
     RESERVAS.append({"id": id_reserva, **dados})
     return Reserva(reserva=id_reserva, politica=VERSAO_POLITICA, **dados)
 

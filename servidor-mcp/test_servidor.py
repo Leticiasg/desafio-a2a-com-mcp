@@ -1,5 +1,6 @@
 import json
 import os
+import secrets
 import socket
 import subprocess
 import sys
@@ -12,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 PASTA = Path(__file__).resolve().parent
+SEGREDO = secrets.token_hex(32)
 VERSAO = "2026-07-28"
 K_VERSAO = "io.modelcontextprotocol/protocolVersion"
 K_CAPS = "io.modelcontextprotocol/clientCapabilities"
@@ -33,7 +35,7 @@ class ServidorTest(unittest.TestCase):
         self.log = tempfile.TemporaryFile()
         self.processo = subprocess.Popen(
             [sys.executable, str(PASTA / "servidor.py")],
-            env={**os.environ, "MCP_PORT": str(porta)},
+            env={**os.environ, "MCP_PORT": str(porta), "REQUEST_STATE_SECRET": SEGREDO},
             stdout=subprocess.DEVNULL,
             stderr=self.log,
         )
@@ -220,10 +222,19 @@ class ServidorTest(unittest.TestCase):
                 prefixo = "Error executing tool consultar_disponibilidade: "
                 self.assertEqual(r["content"][0]["text"], prefixo + mensagem)
 
-    def reservar(self, sala, inicio, fim, responsavel="Doc"):
+    def pedir_reserva(self, sala, inicio, fim, responsavel="Doc", **kw):
         args = {"sala": sala, "inicio": inicio, "fim": fim, "responsavel": responsavel}
-        _, r, _ = self.chamar("tools/call", {"name": "reservar_sala", "arguments": args})
-        return r["result"]
+        params = {"name": "reservar_sala", "arguments": args}
+        return self.chamar("tools/call", params, **kw)
+
+    def reservar(self, *args, **kw):
+        return self.pedir_reserva(*args, **kw)[1]["result"]
+
+    def alternativas(self, sala, inicio, fim):
+        r = self.reservar(sala, inicio, fim)
+        self.assertEqual(r["resultType"], "input_required")
+        [pergunta] = r["inputRequests"].values()
+        return pergunta["params"]["requestedSchema"]["properties"]["sala"]["enum"]
 
     def test_reserva_do_exemplo(self):
         exemplo = json.loads((PASTA.parent / "exemplos/wire/02-tools-call-livre.json").read_text())
@@ -241,9 +252,6 @@ class ServidorTest(unittest.TestCase):
 
     def test_recusa_nao_grava(self):
         for sala, inicio, fim, mensagem in (
-            ("sala-garagem", h("14:30"), h("15:30"), "Sala ocupada nesse intervalo"),
-            ("sala-garagem", "2026-11-03T17:00:00Z", "2026-11-03T18:00:00Z",
-             "Sala ocupada nesse intervalo"),
             ("sala-delorean", h("09:00"), h("10:00"), "Sala inexistente: sala-delorean"),
             ("sala-aquario", h("10:00"), h("09:00"),
              "Intervalo invalido: fim deve ser posterior a inicio"),
@@ -273,13 +281,94 @@ class ServidorTest(unittest.TestCase):
             )
         ]
         self.assertEqual(ids, ["res-0003", "res-0004", "res-0005"])
-        self.assertTrue(self.reservar("sala-porao", h("11:30"), h("12:30"))["isError"])
+        r = self.reservar("sala-porao", h("11:30"), h("12:30"))
+        self.assertEqual(r["resultType"], "input_required")
 
     def test_pedidos_simultaneos(self):
         with ThreadPoolExecutor(20) as executor:
             rs = list(executor.map(
                 lambda _: self.reservar("sala-porao", h("09:00"), h("10:00")), range(20)))
-        self.assertEqual(sum(not r["isError"] for r in rs), 1)
+        self.assertEqual(sum(r["resultType"] == "complete" for r in rs), 1)
+
+    def test_pergunta_do_exemplo(self):
+        arquivo = "exemplos/wire/03-tools-call-conflito-input-required.json"
+        exemplo = json.loads((PASTA.parent / arquivo).read_text())
+        r = self.reservar(**exemplo["request"]["body"]["params"]["arguments"])
+        esperado = exemplo["response"]["body"]["result"]
+        self.assertEqual(r["resultType"], "input_required")
+        # a chave e livre: so o conteudo da pergunta precisa bater
+        self.assertEqual(list(r["inputRequests"].values()), list(esperado["inputRequests"].values()))
+        self.assertTrue(r["requestState"].startswith("v1."), "estado sem lacre")
+        self.assertNotIn("isError", r)
+        # o pedido em outro fuso tambem pergunta
+        utc = ("2026-11-03T17:00:00Z", "2026-11-03T18:00:00Z")
+        self.assertEqual(self.alternativas("sala-garagem", *utc), ["sala-fusca", "sala-mirante"])
+
+    def test_alternativas(self):
+        nove, dez, onze, doze = h("09:00"), h("10:00"), h("11:00"), h("12:00")
+        self.reservar("sala-aquario", nove, dez)
+        # porao, e o empate entre fusca e garagem sai por id; mirante fica fora pelo limite de 3
+        self.assertEqual(
+            self.alternativas("sala-aquario", nove, dez), ["sala-porao", "sala-fusca", "sala-garagem"])
+        self.reservar("sala-porao", nove, dez)
+        self.assertEqual(
+            self.alternativas("sala-porao", nove, dez), ["sala-fusca", "sala-garagem", "sala-mirante"])
+        # fusca ja tem reserva as 16h; aquario e porao sao menores
+        self.assertEqual(
+            self.alternativas("sala-fusca", h("16:00"), h("17:00")), ["sala-garagem", "sala-mirante"])
+        self.reservar("sala-garagem", onze, doze)
+        self.reservar("sala-fusca", onze, doze)
+        self.assertEqual(self.alternativas("sala-garagem", onze, doze), ["sala-mirante"])
+        # so encostar no intervalo nao tira a sala da lista
+        self.assertEqual(
+            self.alternativas("sala-garagem", h("14:00"), h("16:00")), ["sala-fusca", "sala-mirante"])
+
+    def test_sem_alternativa(self):
+        self.reservar("sala-mirante", h("11:00"), h("12:00"))
+        for caps in ({"elicitation": {"form": {}}}, {}):
+            r = self.reservar("sala-mirante", h("11:00"), h("12:00"), meta={**META, K_CAPS: caps})
+            self.assertIs(r["isError"], True)
+            self.assertEqual(
+                r["content"][0]["text"],
+                "Error executing tool reservar_sala: Sem alternativas disponiveis no intervalo")
+
+    def test_capability(self):
+        pedido = ("sala-garagem", h("14:00"), h("15:00"))
+        for caps in ({}, {"elicitation": {"url": {}}}, {"sampling": {}}):
+            with self.subTest(caps=caps):
+                r = self.pedir_reserva(*pedido, meta={**META, K_CAPS: caps})
+                self.recusado(r, -32021)
+                self.assertEqual(
+                    r[1]["error"]["data"], {"requiredCapabilities": {"elicitation": {"form": {}}}})
+        for elicitation in ({"form": {}}, {"form": {}, "url": {}}, {}):
+            with self.subTest(elicitation=elicitation):
+                r = self.reservar(*pedido, meta={**META, K_CAPS: {"elicitation": elicitation}})
+                self.assertEqual(r["resultType"], "input_required")
+        # sem conflito, a capability nao e exigida
+        r = self.reservar("sala-fusca", *pedido[1:], meta={**META, K_CAPS: {}})
+        self.assertEqual(r["structuredContent"]["sala"], "sala-fusca")
+
+    def test_pausa_nao_grava(self):
+        pedido = ("sala-garagem", h("14:00"), h("15:00"))
+        for _ in range(3):
+            self.assertEqual(self.alternativas(*pedido), ["sala-fusca", "sala-mirante"])
+        for sala in ("sala-fusca", "sala-mirante"):
+            self.assertTrue(self.consultar(sala, *pedido[1:])["structuredContent"]["livre"])
+        r = self.reservar("sala-aquario", h("09:00"), h("10:00"))
+        self.assertEqual(r["structuredContent"]["reserva"], "res-0003")
+
+    def test_segredo_obrigatorio(self):
+        for segredo in (None, "", "curto-e-secreto"):
+            with self.subTest(segredo=segredo):
+                env = {k: v for k, v in os.environ.items() if k != "REQUEST_STATE_SECRET"}
+                if segredo is not None:
+                    env["REQUEST_STATE_SECRET"] = segredo
+                r = subprocess.run(
+                    [sys.executable, str(PASTA / "servidor.py")],
+                    env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("Defina REQUEST_STATE_SECRET", r.stderr)
+                self.assertNotIn("curto-e-secreto", r.stdout + r.stderr)
 
     def test_log(self):
         self.chamar("tools/list", meta={**META, "traceparent": TRACE}, id="com-trace")
