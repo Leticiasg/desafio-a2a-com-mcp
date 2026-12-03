@@ -1,15 +1,23 @@
 import json
 import os
 import sys
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 
 import uvicorn
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS
 from pydantic import BaseModel
 
 DADOS = Path(__file__).resolve().parent.parent / "dados"
 SALAS = json.loads((DADOS / "salas.json").read_text(encoding="utf-8"))
+RESERVAS = json.loads((DADOS / "reservas.json").read_text(encoding="utf-8"))
+POLITICA = (DADOS / "politica-de-uso.md").read_text(encoding="utf-8")
+
+FUSO = timezone(timedelta(hours=-3))
+ABERTURA, FECHAMENTO = time(8), time(20)
+DURACAO_MAXIMA = timedelta(hours=2)
 
 
 class Sala(BaseModel):
@@ -23,12 +31,66 @@ class ListaDeSalas(BaseModel):
     salas: list[Sala]
 
 
+class Conflito(BaseModel):
+    id: str
+    inicio: str
+    fim: str
+    responsavel: str
+
+
+class Disponibilidade(BaseModel):
+    sala: str
+    livre: bool
+    conflitos: list[Conflito]
+
+
 mcp = MCPServer("central-de-salas", version="1.0.0")
 
 
 @mcp.tool(description="Lista todas as salas com capacidade e recursos.")
 def listar_salas() -> ListaDeSalas:
     return ListaDeSalas(salas=SALAS)
+
+
+def ler_data(campo: str, valor: str) -> datetime:
+    try:
+        data = datetime.fromisoformat(valor)
+        if data.tzinfo is not None:
+            return data.astimezone(FUSO)
+    except (ValueError, OverflowError):
+        pass
+    raise ToolError(f"Data invalida: {campo} deve estar em ISO 8601 com fuso horario")
+
+
+def validar(sala: str, inicio: str, fim: str) -> tuple[datetime, datetime]:
+    if all(s["id"] != sala for s in SALAS):
+        raise ToolError(f"Sala inexistente: {sala}")
+    de, ate = ler_data("inicio", inicio), ler_data("fim", fim)
+    if ate <= de:
+        raise ToolError("Intervalo invalido: fim deve ser posterior a inicio")
+    if not all(ABERTURA <= d.time() <= FECHAMENTO for d in (de, ate)):
+        raise ToolError("Fora da janela de uso: a politica permite reservas entre 08:00 e 20:00")
+    if ate - de > DURACAO_MAXIMA:
+        raise ToolError("Duracao acima do limite: a politica permite no maximo 2 horas")
+    return de, ate
+
+
+@mcp.tool(description="Diz se uma sala esta livre no intervalo, e quais reservas conflitam.")
+def consultar_disponibilidade(sala: str, inicio: str, fim: str) -> Disponibilidade:
+    de, ate = validar(sala, inicio, fim)
+    conflitos = [
+        r
+        for r in RESERVAS
+        if r["sala"] == sala
+        and datetime.fromisoformat(r["inicio"]) < ate
+        and de < datetime.fromisoformat(r["fim"])
+    ]
+    return Disponibilidade(sala=sala, livre=not conflitos, conflitos=conflitos)
+
+
+@mcp.resource("politica://uso", mime_type="text/markdown")
+def politica_de_uso() -> str:
+    return POLITICA
 
 
 def registrar(corpo: bytes) -> None:
