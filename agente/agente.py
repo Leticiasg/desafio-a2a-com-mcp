@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import secrets
+from collections.abc import Awaitable, Coroutine
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -19,6 +20,7 @@ from cliente_mcp import (
     Trace,
     abrir_trace,
     pedir_reserva,
+    responder_pausa,
 )
 from fastapi import FastAPI, Request, Response
 
@@ -122,6 +124,12 @@ def ler_pedido(texto: str) -> dict[str, str] | None:
     return achado.groupdict() if achado else None
 
 
+def perguntar(task: Task, pausa: Pausa) -> None:
+    """O input_required do MCP vira INPUT_REQUIRED na Task, que guarda a propria pausa."""
+    task.pausa = pausa
+    task.mudar("TASK_STATE_INPUT_REQUIRED", f"alternativas: {', '.join(pausa.alternativas)}")
+
+
 def aplicar(task: Task, resultado: Resultado) -> None:
     match resultado:
         case Reserva(dados):
@@ -131,13 +139,21 @@ def aplicar(task: Task, resultado: Resultado) -> None:
             )
             texto = f"Reserva {dados.get('reserva')} confirmada na {dados.get('sala')}."
             task.mudar("TASK_STATE_COMPLETED", texto)
-        case Pausa(alternativas=alternativas):
-            task.pausa = resultado
-            task.mudar("TASK_STATE_INPUT_REQUIRED", f"alternativas: {', '.join(alternativas)}")
+        case Pausa():
+            perguntar(task, resultado)
         case Recusa(motivo):
             task.mudar("TASK_STATE_CANCELED", motivo)
         case ErroTool(mensagem) | ErroProtocolo(mensagem=mensagem) | FalhaDeRede(mensagem):
             task.mudar("TASK_STATE_FAILED", mensagem)
+
+
+async def concluir(task: Task, chamada: Awaitable[Resultado]) -> None:
+    try:
+        aplicar(task, await chamada)
+    except Exception:
+        # Sem isto, a Task ficaria em WORKING para sempre.
+        logging.exception("erro inesperado na Task %s", task.id)
+        task.mudar("TASK_STATE_FAILED", "Erro interno do agente")
 
 
 async def executar(task: Task, texto: str) -> None:
@@ -145,12 +161,27 @@ async def executar(task: Task, texto: str) -> None:
     pedido = ler_pedido(texto)
     if pedido is None:
         return task.mudar("TASK_STATE_FAILED", f"Pedido fora do formato. Use: {FORMATO}")
-    try:
-        aplicar(task, await pedir_reserva(pedido, task.trace))
-    except Exception:
-        # Sem isto, a Task ficaria em WORKING para sempre.
-        logging.exception("erro inesperado na Task %s", task.id)
-        task.mudar("TASK_STATE_FAILED", "Erro interno do agente")
+    await concluir(task, pedir_reserva(pedido, task.trace))
+
+
+async def retomar(pausa: Pausa, escolha: str, trace: Trace) -> Resultado:
+    resultado = await responder_pausa(pausa, None if escolha == "recusar" else escolha, trace)
+    if isinstance(resultado, ErroProtocolo) and resultado.codigo == -32602:
+        return ErroProtocolo(-32602, "A pausa expirou ou nao vale mais. Envie o pedido de novo.")
+    return resultado
+
+
+def continuar(task: Task, texto: str) -> Coroutine[Any, Any, None] | None:
+    """Devolve a retomada a executar, ou None se a escolha nao serve."""
+    pausa = task.pausa
+    achado = re.fullmatch(r"escolha=(\S+)", texto.strip())
+    if achado is None or achado[1] not in [*pausa.alternativas, "recusar"]:
+        perguntar(task, pausa)
+        return None
+    # Sem await ate aqui: uma segunda resposta ja encontra a Task em WORKING.
+    task.pausa = None
+    task.status = {"state": "TASK_STATE_WORKING"}
+    return concluir(task, retomar(pausa, achado[1], task.trace))
 
 
 def ler_mensagem(params: dict[str, Any]) -> tuple[dict[str, Any], str]:
@@ -192,18 +223,22 @@ async def enviar_mensagem(params: dict[str, Any], traceparent: str | None) -> di
         task = buscar_task(mensagem["taskId"])
         if mensagem.get("contextId", task.contexto) != task.contexto:
             raise ErroA2A(-32602, "contextId nao pertence a Task")
-        if task.status["state"] in TERMINAIS:
-            motivo = "A Task ja terminou"
-        else:
-            # shortcut: continuar uma pausa ainda nao existe
-            motivo = "A Task nao aceita mensagens agora"
-        raise ErroA2A(-32004, motivo, "UNSUPPORTED_OPERATION", taskId=task.id)
+        if task.status["state"] != "TASK_STATE_INPUT_REQUIRED":
+            terminou = task.status["state"] in TERMINAIS
+            motivo = "A Task ja terminou" if terminou else "A Task esta em andamento"
+            raise ErroA2A(-32004, motivo, "UNSUPPORTED_OPERATION", taskId=task.id)
+        task.historico.append(mensagem)
+        acao = continuar(task, texto)
+        if acao is None:
+            return {"task": task.publicar()}
+    else:
+        task = Task(abrir_trace(traceparent), mensagem.get("contextId") or novo_id("ctx"))
+        task.historico.append(mensagem)
+        TASKS[task.id] = task
+        acao = executar(task, texto)
 
-    task = Task(abrir_trace(traceparent), mensagem.get("contextId") or novo_id("ctx"))
-    task.historico.append(mensagem)
-    TASKS[task.id] = task
     # Tarefa separada: se o cliente desconectar, o pedido ao MCP nao e cortado no meio.
-    execucao = asyncio.create_task(executar(task, texto))
+    execucao = asyncio.create_task(acao)
     EM_ANDAMENTO.add(execucao)
     execucao.add_done_callback(EM_ANDAMENTO.discard)
     if configuracao.get("returnImmediately") is not True:

@@ -89,9 +89,9 @@ class ComServidor(unittest.TestCase):
         self.subir()
         self.addCleanup(self.parar)
 
-    def subir(self):
+    def subir(self, opcoes=()):
         self.processo = subprocess.Popen(
-            [sys.executable, str(PASTA.parent / "servidor-mcp/servidor.py")],
+            [sys.executable, *opcoes, str(PASTA.parent / "servidor-mcp/servidor.py")],
             env={**os.environ, "MCP_PORT": str(self.porta), "REQUEST_STATE_SECRET": self.segredo},
             stdout=subprocess.DEVNULL, stderr=self.log)
         for _ in range(100):

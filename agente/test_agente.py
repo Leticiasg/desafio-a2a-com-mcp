@@ -4,10 +4,13 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import test_cliente_mcp as base
@@ -18,6 +21,42 @@ h = base.h
 
 def reservar(sala="sala-garagem", inicio="14:00", fim="15:00", responsavel="Marty"):
     return f"reservar sala={sala} inicio={h(inicio)} fim={h(fim)} responsavel={responsavel}"
+
+
+class Espelho:
+    """Repassa tudo ao servidor MCP e guarda os corpos que passaram."""
+
+    def __init__(self, destino):
+        self.trocas = trocas = []
+
+        class Tratador(BaseHTTPRequestHandler):
+            def do_POST(self):
+                corpo = self.rfile.read(int(self.headers["Content-Length"]))
+                headers = {k: v for k, v in self.headers.items()
+                           if k.lower() not in ("host", "connection", "content-length")}
+                try:
+                    r = urllib.request.urlopen(urllib.request.Request(destino, corpo, headers))
+                except urllib.error.HTTPError as e:
+                    r = e
+                with r:
+                    saida = r.read()
+                trocas.append((json.loads(corpo), json.loads(saida)))
+                self.send_response(r.status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(saida)))
+                self.end_headers()
+                self.wfile.write(saida)
+
+            def log_message(self, *args):
+                pass
+
+        self.http = ThreadingHTTPServer(("127.0.0.1", 0), Tratador)
+        self.url = f"http://127.0.0.1:{self.http.server_port}/mcp"
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+
+    def fechar(self):
+        self.http.shutdown()
+        self.http.server_close()
 
 
 class AgenteTest(base.ComServidor):
@@ -80,6 +119,27 @@ class AgenteTest(base.ComServidor):
     def ver(self, task_id):
         return self.rpc("GetTask", {"id": task_id})["result"]["task"]
 
+    def escolher(self, task, texto, **kw):
+        return self.enviar(texto, mensagem={"taskId": task["id"]}, **kw)
+
+    def assertPausada(self, task, *salas):
+        self.assertEqual(task["status"]["state"], "TASK_STATE_INPUT_REQUIRED")
+        linha = {"text": "alternativas: " + ", ".join(salas)}
+        self.assertEqual(task["status"]["message"]["parts"], [linha])
+        self.assertEqual(task["artifacts"], [])
+
+    def assertReservada(self, task, sala):
+        self.assertEqual(task["status"]["state"], "TASK_STATE_COMPLETED", task["status"])
+        dados = json.loads(task["artifacts"][0]["parts"][0]["text"])
+        self.assertEqual(dados["sala"], sala)
+        return dados
+
+    def metodos(self):
+        return [m for m, _, _ in self.ler_log()]
+
+    def ler_log_agente(self):
+        return os.pread(self.log_agente.fileno(), 1_000_000, 0).decode()
+
     def assertFalhou(self, task, mensagem):
         self.assertEqual(task["status"]["state"], "TASK_STATE_FAILED")
         self.assertIn(mensagem, task["status"]["message"]["parts"][0]["text"])
@@ -126,11 +186,7 @@ class AgenteTest(base.ComServidor):
             self.assertEqual(task.keys(), modelo.keys())
             self.assertEqual(task["status"]["message"].keys(), modelo["status"]["message"].keys())
             self.assertEqual([m.keys() for m in task["history"]], [m.keys() for m in modelo["history"]])
-        # a continuacao ainda nao existe e nao muda a Task
-        self.assertErro(self.enviar("escolha=sala-fusca", mensagem={"taskId": task["id"]}), -32004)
         self.assertEqual(self.ver(task["id"]), task)
-        self.log_agente.seek(0)
-        self.assertNotIn(b"v1.", self.log_agente.read())
 
     def test_get_task_durante(self):
         falso = base.ServidorFalso(espera=1.5)
@@ -246,6 +302,138 @@ class AgenteTest(base.ComServidor):
         for i, task in enumerate(tasks):
             dados = json.loads(task["artifacts"][0]["parts"][0]["text"])
             self.assertEqual((dados["inicio"], dados["responsavel"]), (h(f"{9 + i:02}:00"), f"P{i}"))
+
+    def test_continuacao_do_exemplo(self):
+        # no exemplo, a Fusca ja estava ocupada e so sobrava a Mirante
+        self.task(reservar("sala-fusca"))
+        pausada = self.task(reservar())
+        self.assertPausada(pausada, "sala-mirante")
+        task = self.escolher(pausada, "escolha=sala-mirante")["result"]["task"]
+        corpo = json.loads((PASTA.parent / "exemplos/wire/10-a2a-send-message-continuacao.json").read_text())
+        modelo = corpo["response"]["body"]["result"]["task"]
+        self.assertEqual(task.keys(), modelo.keys())
+        self.assertEqual((task["id"], task["contextId"]), (pausada["id"], pausada["contextId"]))
+        self.assertEqual(task["status"]["state"], modelo["status"]["state"])
+        self.assertEqual([m["parts"] for m in task["history"]][:3],
+                         [m["parts"] for m in modelo["history"]][:3])
+        self.assertEqual([m.keys() for m in task["history"]], [m.keys() for m in modelo["history"]])
+        dados = self.assertReservada(task, "sala-mirante")
+        esperado = json.loads(modelo["artifacts"][0]["parts"][0]["text"])
+        self.assertEqual({**dados, "reserva": None}, {**esperado, "reserva": None})
+        self.assertEqual(list(dados), list(esperado))
+        self.assertEqual(self.ver(task["id"]), task)
+        # terminada: recusa mais mensagens e nao muda
+        for texto in ("escolha=sala-fusca", "escolha=recusar", reservar("sala-porao")):
+            self.assertErro(self.escolher(task, texto), -32004)
+        self.assertEqual(self.ver(task["id"]), task)
+
+    def test_recusa(self):
+        pausada = self.task(reservar())
+        task = self.escolher(pausada, "escolha=recusar")["result"]["task"]
+        self.assertEqual(task["status"]["state"], "TASK_STATE_CANCELED")
+        self.assertEqual(task["artifacts"], [])
+        self.assertErro(self.escolher(task, "escolha=sala-fusca"), -32004)
+        self.assertPausada(self.task(reservar()), "sala-fusca", "sala-mirante")
+
+    def test_escolha_errada_e_certa(self):
+        pausada = self.task(reservar())
+        antes = self.metodos()
+        for texto in ("escolha=sala-aquario", "escolha=sala-garagem", "escolha=", "escolha=Recusar",
+                      "escolha=sala-fusca, sala-mirante", "sala-fusca", "ola", "", reservar("sala-porao")):
+            with self.subTest(texto=texto):
+                task = self.escolher(pausada, texto)["result"]["task"]
+                self.assertPausada(task, "sala-fusca", "sala-mirante")
+        self.assertEqual(self.metodos(), antes, "escolha errada nao chega ao servidor MCP")
+        self.assertReservada(self.escolher(pausada, "escolha=sala-fusca")["result"]["task"], "sala-fusca")
+
+    def test_segunda_pausa(self):
+        pausada = self.task(reservar())
+        self.task(reservar("sala-fusca"))
+        task = self.escolher(pausada, "escolha=sala-fusca")["result"]["task"]
+        self.assertPausada(task, "sala-mirante")
+        self.assertPausada(self.escolher(pausada, "escolha=sala-fusca")["result"]["task"], "sala-mirante")
+        self.assertReservada(self.escolher(pausada, "escolha=sala-mirante")["result"]["task"], "sala-mirante")
+
+    def test_sem_alternativa_na_volta(self):
+        pausada = self.task(reservar())
+        self.task(reservar("sala-fusca"))
+        self.task(reservar("sala-mirante"))
+        self.assertFalhou(self.escolher(pausada, "escolha=sala-fusca")["result"]["task"],
+                          "Sem alternativas disponiveis no intervalo")
+
+    def test_duas_pausadas_em_ordem_trocada(self):
+        a = self.task(reservar("sala-fusca", "16:00", "17:00", "Lorraine"))
+        b = self.task(reservar(responsavel="George"))
+        rb = self.assertReservada(self.escolher(b, "escolha=sala-mirante")["result"]["task"], "sala-mirante")
+        ra = self.assertReservada(self.escolher(a, "escolha=sala-mirante")["result"]["task"], "sala-mirante")
+        self.assertEqual((ra["inicio"], ra["responsavel"]), (h("16:00"), "Lorraine"))
+        self.assertEqual((rb["inicio"], rb["responsavel"]), (h("14:00"), "George"))
+        self.assertNotEqual(ra["reserva"], rb["reserva"])
+
+    def test_respostas_simultaneas(self):
+        for rodada in range(3):
+            pausada = self.task(reservar("sala-garagem", "14:00", "15:00"))
+            salas = pausada["status"]["message"]["parts"][0]["text"].removeprefix("alternativas: ").split(", ")
+            if pausada["status"]["state"] != "TASK_STATE_INPUT_REQUIRED":
+                break
+            with ThreadPoolExecutor(10) as executor:
+                rs = list(executor.map(
+                    lambda i: self.escolher(pausada, f"escolha={salas[i % len(salas)]}"), range(10)))
+            feitas = [r for r in rs if "result" in r]
+            self.assertEqual(len(feitas), 1, rs)
+            for r in rs:
+                if r not in feitas:
+                    self.assertErro(r, -32004)
+            self.assertEqual(len(self.ver(pausada["id"])["artifacts"]), 1)
+        self.assertGreater(rodada, 0)
+
+    def test_pausa_vencida(self):
+        pausada = self.task(reservar())
+        self.parar()
+        # o mesmo servidor, com o relogio 601 segundos adiantado
+        adiantar = ("import runpy, sys, time; agora = time.time; time.time = lambda: agora() + 601; "
+                    "runpy.run_path(sys.argv[1], run_name='__main__')")
+        self.subir(["-c", adiantar])
+        task = self.escolher(pausada, "escolha=sala-fusca")["result"]["task"]
+        self.assertFalhou(task, "A pausa expirou ou nao vale mais")
+        self.assertIn("requestState rejected on tools/call: expired",
+                      os.pread(self.log.fileno(), 1_000_000, 0).decode())
+
+    def test_servidor_desligado_na_pausa(self):
+        pausada = self.task(reservar())
+        self.parar()
+        self.assertFalhou(self.escolher(pausada, "escolha=sala-fusca")["result"]["task"],
+                          "Servidor MCP indisponivel")
+
+    def test_reinicio_na_pausa(self):
+        pausada = self.task(reservar())
+        self.parar()
+        self.subir()
+        self.assertReservada(self.escolher(pausada, "escolha=sala-fusca")["result"]["task"], "sala-fusca")
+
+    def test_o_que_vai_para_o_servidor(self):
+        espelho = Espelho(os.environ["MCP_URL"])
+        self.addCleanup(espelho.fechar)
+        self.subir_agente(MCP_URL=espelho.url)
+        outro = "0af7651916cd43dd8448eb211c80319c"
+        pausada = self.task(reservar(), traceparent=f"00-{base.TRACE_ID}-00f067aa0ba902b7-01")
+        task = self.escolher(
+            pausada, "escolha=sala-fusca", traceparent=f"00-{outro}-00f067aa0ba902b7-01")["result"]["task"]
+        self.assertReservada(task, "sala-fusca")
+
+        [(pedido, pergunta), (volta, _)] = [
+            (e, s) for e, s in espelho.trocas if e["method"] == "tools/call"]
+        self.assertNotEqual(pedido["id"], volta["id"])
+        self.assertEqual(volta["params"]["arguments"], pedido["params"]["arguments"])
+        estado = pergunta["result"]["requestState"]
+        self.assertEqual(volta["params"]["requestState"], estado)
+        [chave] = pergunta["result"]["inputRequests"]
+        self.assertEqual(volta["params"]["inputResponses"],
+                         {chave: {"action": "accept", "content": {"sala": "sala-fusca"}}})
+        traces = {e["params"]["_meta"]["traceparent"].split("-")[1] for e, _ in espelho.trocas}
+        self.assertEqual(traces, {base.TRACE_ID}, "vale o primeiro trace-id da Task")
+        self.assertNotIn(estado, self.ler_log_agente())
+        self.assertNotIn(estado, json.dumps([pausada, task, self.ver(task["id"])]))
 
     def test_deterministico(self):
         a, b = self.task(reservar()), self.task(reservar())
